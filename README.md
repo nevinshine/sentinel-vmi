@@ -1,51 +1,108 @@
 # Sentinel VMI
 
-### KVM-backed VMI Mediation Engine
+### KVM-backed Virtual Machine Introspection & Mediation Architecture
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Hardware-AMD--V%20%2F%20NPT-orange?style=for-the-badge&logo=amd" />
-  <img src="https://img.shields.io/badge/Layer-Hypervisor%20(EL2)-blueviolet?style=for-the-badge" />
-  <img src="https://img.shields.io/badge/Introspection-kvmi--v7-00b894?style=for-the-badge" />
-  <img src="https://img.shields.io/badge/Version-1.0-blue?style=for-the-badge" />
-  <img src="https://img.shields.io/badge/License-GPL-green?style=for-the-badge" />
+  <img src="https://img.shields.io/badge/Architecture-AMD--V%20%2F%20ARMv8-orange?style=for-the-badge&logo=amd" />
+  <img src="https://img.shields.io/badge/Layer-Hypervisor%20%2F%20EL2-blueviolet?style=for-the-badge" />
+  <img src="https://img.shields.io/badge/Research-eBPF%20%2F%20VMI-00b894?style=for-the-badge" />
+  <img src="https://img.shields.io/badge/Status-Experimental%20Research-yellow?style=for-the-badge" />
 </p>
 
-> **Status:** Experimental prototype (alpha)
-
-## Threat Model
-
-Sentinel VMI protects against fully compromised Ring 0 (kernel) operating systems, specifically targeting advanced rootkits and malicious firmware behavior.
-**In Scope**: Kernel `sys_call_table` modifications, hidden processes, and unauthorized direct memory access (DMA).
-**Assumptions**: The Hypervisor is trusted, isolated from the guest, and possesses an uncorrupted view of the hardware state. Nested Virtualization capabilities in the CPU are functional and secure.
-**Out of Scope / Limitations**: Hypervisor breakout vulnerabilities (VM escape) and microarchitectural side-channels (e.g., Spectre, Meltdown) are out of scope.
+> **Status:** Experimental research repository. The hypervisor-based VMI architecture is a design target; the current source snapshot contains supporting eBPF attribution experiments and a separate XDP enforcement prototype, not a complete KVM introspection engine.
 
 ---
 
-Sentinel VMI is the hypervisor-assisted introspection layer of the unified Sentinel Stack. It operates below the Linux kernel using AMD-V hardware virtualization extensions and ARMv8 EL2 Virtualization Extensions. It assumes the guest OS is already compromised and enforces security from outside the trust boundary entirely.
+## Threat Model
+
+Sentinel VMI is designed around a security problem in which the guest operating system can no longer be trusted.
+
+A compromised guest kernel can manipulate its own data structures, falsify telemetry, hide processes, and interfere with monitoring software executing inside the guest. A monitoring mechanism that relies exclusively on guest-kernel telemetry therefore cannot establish an independent view of guest state.
+
+The proposed Sentinel VMI architecture explores using an external virtualization boundary to inspect guest memory and, eventually, enforce integrity policies independently of guest-kernel cooperation.
+
+**Target threat model**
+
+- Kernel-mode rootkits and malicious modifications to selected guest kernel structures.
+- Manipulation of guest process lists and other kernel metadata.
+- Unauthorized modifications to selected guest memory regions.
+- Guest-kernel tampering with monitoring and security telemetry.
+- Attempts to bypass security controls operating exclusively inside the guest.
+
+**Trust assumptions**
+
+- The host kernel and KVM virtualization layer remain trusted.
+- The VMM and its management components are within the trusted computing base.
+- The processor's virtualization implementation operates correctly.
+- Host-side introspection state and policy data are protected from guest modification.
+- Guest memory layouts and symbols are resolved using information appropriate to the guest kernel version.
+
+**Out of scope / limitations**
+
+- Host-kernel compromise and hypervisor escape.
+- Malicious firmware or compromised hardware trust roots.
+- Microarchitectural side channels such as Spectre and Meltdown.
+- Device DMA attacks without appropriate IOMMU and device-isolation protections.
+- Guarantees against every possible kernel rootkit or memory-corruption technique.
+
+> [!IMPORTANT]
+> A hypervisor-based monitor can establish a separate trust boundary from the guest, but it is not automatically immune to attacks. KVM relies on the host Linux kernel, and a compromised host or vulnerable virtualization layer can invalidate the monitor's assumptions. Sentinel VMI must demonstrate this separation through an independently tested implementation rather than relying on the hypervisor label alone.
+
+---
+
+Sentinel VMI is intended to become the hypervisor-assisted introspection layer of the broader Sentinel security architecture.
+
+The long-term design investigates two virtualization environments:
+
+- **AMD x86-64:** KVM, AMD-V (SVM), Nested Page Tables (NPT), and virtualization exits.
+- **ARM64:** EL2 virtualization and Stage-2 address translation.
+
+These are separate architectural implementation paths. The ARM Stage-2 mechanisms described later in this document are not an implementation of AMD NPT, and neither path is currently integrated into a complete Sentinel VMI runtime in this repository snapshot.
+
+The repository also preserves earlier experiments in process-to-network attribution, application observability, and XDP-based network enforcement. These are documented separately from the proposed hypervisor engine.
 
 ---
 
 ## What is Sentinel VMI? (The Simple Version)
 
-Imagine the operating system kernel (Ring 0) is a vault inside a high-security building. If a rootkit gets inside the vault and locks the doors, traditional security cameras inside the vault can be turned off or blinded by the attacker.
+Imagine the operating system kernel (Ring 0) is a vault inside a high-security building.
 
-**Sentinel VMI puts the cameras inside the concrete walls and foundation of the building itself (The Hypervisor).** Even if a rootkit takes total control of the operating system kernel, it is physically impossible for the rootkit to detect or disable Sentinel VMI, because Sentinel VMI controls the very hardware the kernel is running on.
+If a rootkit gains control of the vault, it may be able to manipulate the cameras, disable alarms, or conceal activity from monitoring software located inside that same vault.
 
-- The hypervisor marks the kernel's `sys_call_table` as **read-only at the hardware level** (Nested Page Tables)
-- If a rootkit attempts to overwrite it, the CPU triggers a **hardware fault (#NPF)** that Sentinel VMI intercepts
-- The rootkit's PID is identified and pushed to **Hyperion XDP** for low-latency network isolation
-- The compromised process is flagged in **Telos Runtime** to trigger an immediate **Network Slam**
+Traditional in-guest security mechanisms have a fundamental limitation: they operate within the environment they are attempting to protect.
+
+**Sentinel VMI explores moving the inspection boundary outside the guest operating system.**
+
+The hypervisor acts as an external observation and mediation layer. It can inspect guest memory through virtualization interfaces without relying exclusively on information reported by the guest kernel.
+
+The intended architecture is to:
+
+- Inspect selected guest kernel structures from outside the guest.
+- Detect unauthorized changes to sensitive memory regions.
+- Attribute suspicious guest execution to relevant processes where reliable evidence exists.
+- Generate security events independently of guest-kernel telemetry.
+- Eventually coordinate external network or runtime enforcement.
+
+The proposed enforcement model includes hardware-backed protection of selected guest memory pages using NPT or Stage-2 permissions. Such protection requires appropriate hypervisor integration and fault handling; it is not currently implemented in the checked-in source.
 
 > [!IMPORTANT]
-> The primary assumption of Sentinel VMI is that the guest operating system is **entirely compromised**. All telemetry generated by the guest kernel is considered inherently untrustworthy. Enforcement and introspection occur completely outside the guest's execution context, relying strictly on hardware-enforced memory translation regimes and architectural fault exceptions.
+> Sentinel VMI's intended trust model treats guest-kernel telemetry as untrusted when the guest is assumed compromised. Host-side introspection and enforcement must remain outside the guest's trust boundary. The current repository does not yet provide the complete implementation needed to establish this guarantee.
 
 ---
 
 ## How It Works (Technical Deep Dive)
 
-Sentinel VMI operates at the Hypervisor Exception Level (EL2 on ARMv8 or root mode on AMD-V). It leverages architectural registers to safely manipulate the guest environment, strictly controlling how the guest interprets memory.
+The proposed architecture places introspection and policy enforcement at the virtualization boundary.
+
+On x86-64, AMD-V provides the SVM virtualization environment, with Nested Page Tables providing guest-physical to host-physical address translation and associated access permissions.
+
+On ARM64, EL2 controls the virtualization environment and Stage-2 translation constrains guest access to intermediate physical addresses.
+
+The architectural objective is similar across both platforms: control how guest memory is mapped and accessed from a more privileged virtualization context.
 
 ### Architecture
+
+The following diagram describes the **target architecture**, not a verified end-to-end implementation.
 
 ```mermaid
 graph TD
@@ -54,157 +111,447 @@ graph TD
     classDef hyperSpace fill:#1e1e1e,stroke:#00ADD8,stroke-width:2px,color:#fff
     classDef bridgeSpace fill:#1e1e1e,stroke:#E5C07B,stroke-width:2px,color:#fff
 
-    subgraph Ring_3 ["Ring 3 (Guest Userspace)"]
+    subgraph Ring_3 ["Guest Userspace"]
         A["User Process"] -->|Syscall| K
     end
 
-    subgraph Ring_0 ["Ring 0 (Guest Kernel - COMPROMISED)"]
-        K["Linux Kernel"] -->|Rootkit modifies| SCT[("sys_call_table")]
-        K -->|task_struct walk| TASKS[("Process List")]
+    subgraph Ring_0 ["Guest Kernel - Potentially Compromised"]
+        K["Linux Kernel"] --> SCT[("sys_call_table")]
+        K --> TASKS[("Process Structures")]
     end
 
-    subgraph Ring_Minus1 ["Hypervisor (TRUSTED)"]
-        SCT -.->|NPT Write Fault| NPF["#NPF Trap Handler"]
-        NPF --> ANALYSIS["Fault Analysis Engine"]
-        ANALYSIS -->|Legitimate| EMULATE["Emulate & Resume"]
-        ANALYSIS -->|Malicious| DETECT["Rootkit Detection"]
-        DETECT --> WALKER["Task Walker"]
-        WALKER -->|Identify PID| BRIDGE["Cross-Layer Bridge"]
+    subgraph Hypervisor ["Host / Hypervisor Trust Boundary"]
+        SCT -.->|Protected-page violation| NPF["Virtualization Fault Handling"]
+        NPF --> ANALYSIS["Fault Analysis"]
+        ANALYSIS -->|Authorized operation| RESUME["Controlled Resume"]
+        ANALYSIS -->|Suspicious modification| DETECT["Integrity Detection"]
+        DETECT --> WALKER["Guest Memory Analysis"]
+        WALKER --> BRIDGE["Security Event Producer"]
     end
 
-    subgraph Cross_Layer ["Cross-Layer Enforcement"]
-        BRIDGE -->|vmi_alert_map| TELOS["Telos Runtime"]
-        BRIDGE -->|vmi_alert_map| XDP["Hyperion XDP"]
-        TELOS -->|Network Slam| BLOCK1(("EPERM"))
-        XDP -->|XDP_DROP| BLOCK2(("Packet Drop"))
+    subgraph Cross_Layer ["Proposed External Enforcement"]
+        BRIDGE -->|Process / Flow Context| TELOS["Telos Runtime"]
+        BRIDGE -->|Network Flow Decision| XDP["Hyperion XDP"]
+        TELOS --> RESPONSE["Runtime Policy Response"]
+        XDP --> DROP["XDP_DROP"]
     end
 
     class A userSpace
     class K,SCT,TASKS kernelSpace
-    class NPF,ANALYSIS,EMULATE,DETECT,WALKER,BRIDGE hyperSpace
-    class TELOS,XDP,BLOCK1,BLOCK2 bridgeSpace
+    class NPF,ANALYSIS,RESUME,DETECT,WALKER,BRIDGE hyperSpace
+    class TELOS,XDP,RESPONSE,DROP bridgeSpace
 ```
+
+The diagram shows the intended relationship between guest introspection and external enforcement. The current repository does not contain the complete guest-memory fault-monitoring or cross-layer event path represented here.
 
 ### The Four-Phase Architecture
 
-Sentinel VMI is engineered in four progressive phases, each building on the previous:
+The original Sentinel VMI design is organized into four foundational phases.
+
+Each phase represents an engineering objective. The phase descriptions below distinguish the intended architecture from the implementation currently present.
 
 **Phase 1: Raw Memory Introspection**
-- KVM file descriptor management and kvmi-v7 API handshake
-- Raw guest physical memory dump via `kvmi_read_physical()`
-- Page table walker for guest virtual to physical address translation
-- Guest physical address is not host physical address; KVM memslots are required to translate
+
+*Objective: Establish an external guest-memory inspection interface.*
+
+Design requirements:
+
+- KVM file descriptor management and VM session lifecycle.
+- KVMI-v7 API handshake and session establishment where supported.
+- Raw guest physical memory reads through a supported introspection interface.
+- Guest virtual address to guest physical address translation.
+- Guest physical address to host-backed memory resolution through KVM memory metadata.
+- VM pause/resume and safe cleanup of introspection resources.
+- Error handling for invalid addresses, unavailable mappings, and transient access failures.
+
+An important distinction is that guest physical addresses are not automatically host physical addresses.
+
+For a conventional KVM guest, guest physical memory is associated with userspace-backed memory slots. An introspection implementation must understand the memory-slot mapping when resolving guest physical addresses to their host-side backing.
+
+**Current status:** No root-level KVM/KVMI session manager or guest-memory access implementation is present in the current source tree.
+
+---
 
 **Phase 2: Semantic Gap Bridging**
-- BTF-first offset loader with kernel-profile fallback for `task_struct` parsing
-- Process list walker from `init_task` through the entire linked list
-- Expanded extraction: PID, TGID, PPID, `comm`, `mm`, files, namespaces, start time, flags
-- Credential parsing: uid/gid/euid/egid/capabilities
-- Behavioral analytics: privilege transitions, orphan tasks, fork-bomb patterns, suspicious ancestry
 
-**Phase 3: NPT Guard (The Core Innovation)**
-- Nested Page Table manipulation via KVM ioctl
-- `sys_call_table` physical address resolution and NPT entry modification to mark page read-only at hypervisor level
-- `#NPF` (Nested Page Fault) trap handler with fault analysis to distinguish legitimate kernel writes from rootkit modifications
-- Multi-region integrity baseline with periodic hash revalidation
-- Optional IDT/GDT/LSTAR/kernel_text guard regions via runtime configuration
+*Objective: Convert raw guest memory into meaningful kernel-level information.*
+
+A raw memory reader alone cannot determine whether a process is hidden, whether credentials have changed, or whether a kernel structure is inconsistent.
+
+The proposed semantic layer interprets guest memory using kernel symbols, type information, and structure offsets.
+
+Design requirements:
+
+- BTF-first offset discovery.
+- Kernel-version identification and profile matching.
+- Carefully validated fallback offsets where BTF is unavailable.
+- `init_task` resolution and process-list traversal.
+- Extraction of PID, TGID, PPID, `comm`, `mm`, files, and namespaces.
+- Credential inspection, including UID, GID, EUID, EGID, and capabilities.
+- Process ancestry reconstruction.
+- Detection research for hidden tasks, suspicious process relationships, and structural inconsistencies.
+
+Potential analysis areas:
+
+| Analysis Area | Intended Observation |
+|:---|:---|
+| Process visibility | Compare externally reconstructed processes with guest-reported process lists |
+| Credential changes | Detect unexpected changes in privilege state |
+| Process ancestry | Identify unusual parent-child relationships |
+| Memory mappings | Inspect selected `mm_struct` and `vm_area_struct` metadata |
+| Kernel structures | Detect inconsistencies in selected linked data structures |
+| Execution history | Correlate changes over time rather than relying on isolated snapshots |
+
+**Current status:** The current repository contains experimental application and network attribution code, not the external Linux `task_struct` introspection engine described here.
+
+---
+
+**Phase 3: NPT Guard (The Core Hardware-Enforcement Objective)**
+
+*Objective: Investigate hardware-enforced integrity protection for selected guest memory.*
+
+The proposed AMD x86-64 implementation explores protecting sensitive guest memory pages through Nested Page Tables.
+
+Potential protection targets include:
+
+- `sys_call_table`.
+- Selected kernel text regions.
+- IDT and GDT structures.
+- Kernel entry-related state such as LSTAR, where the architecture and implementation permit meaningful monitoring.
+
+The proposed protection lifecycle is:
+
+1. Resolve the target guest memory region.
+2. Translate the guest virtual address into the relevant guest physical address.
+3. Determine the associated KVM memory backing.
+4. Establish an external protection policy.
+5. Detect a protected-page access violation through the virtualization fault path.
+6. Classify the operation and decide whether it can safely resume.
+7. Re-establish protection after any permitted modification.
+
+**Important implementation constraint**
+
+A standard KVM userspace interface does not expose a general-purpose ioctl for arbitrary per-page NPT policy manipulation or a complete userspace `#NPF` trap engine.
+
+KVM exposes memory-region operations and selected memory attributes, but a custom page-protection and fault-classification design must be implemented at the appropriate KVM/hypervisor layer. The existence of AMD-V or NPT support alone does not provide the proposed engine.
+
+**Current status:** No NPT guard, protected-page lifecycle, or `#NPF` handler is present in the current source tree.
+
+---
 
 **Phase 4: Cross-Layer Bridge**
-- Malicious PID detection from Phase 2 + Phase 3 combined
-- Pinned eBPF map `vmi_alert_map` for cross-layer signal propagation (PID to threat_level)
-- Signal to Hyperion XDP for low-latency drops on malicious PIDs
-- Signal to Telos Runtime for taint elevation to `TAINT_CRITICAL`
-- Producer orchestration policy with dedup and suspicious burst escalation
+
+*Objective: Connect independently generated security evidence to external enforcement systems.*
+
+The broader Sentinel architecture intends to use VMI findings as inputs to other security components.
+
+The proposed data flow is:
+
+- Guest-memory analysis identifies suspicious state.
+- A trusted producer creates a structured security event.
+- Event attribution associates the finding with a process or network flow where possible.
+- External runtime and network enforcement components receive the relevant decision.
+- Policy changes are applied with explicit lifecycle and recovery handling.
+
+The original design includes:
+
+- A pinned eBPF map as a possible low-latency event interface.
+- Process and threat-level metadata.
+- Hyperion XDP network enforcement.
+- Telos Runtime policy or taint updates.
+- Sentinel Runtime security responses.
+- Event deduplication and escalation.
+
+**Current status:** The repository contains a separate Hyperion XDP implementation and experimental attribution code. It does not contain the proposed VMI producer, shared `vmi_alert_map` contract, or verified integration with Telos Runtime.
 
 > [!NOTE]
-> Even a fully compromised kernel CANNOT modify `sys_call_table`. The hardware enforces the write protection. No kernel-level bypass exists because the enforcement originates from a higher privilege level than Ring 0.
+> Process IDs and packet identities are not interchangeable. XDP operates on packet metadata and does not inherently know the originating host process. A real process-to-network enforcement pipeline must establish and validate the mapping between process identity, socket identity, and network-flow identity before an XDP policy can be applied.
 
 ### Cross-Layer Signal Flow
 
+The following represents the intended future path:
+
+```text
+External guest-memory inspection
+       |
+       v
+Integrity or structural anomaly
+       |
+       v
+Security event generation
+       |
+       v
+Process / execution attribution
+       |
+       v
+Network-flow correlation
+       |
+       +----> Hyperion XDP policy
+       |
+       +----> Telos Runtime policy
+       |
+       +----> Sentinel Runtime response
 ```
-VMI detects rootkit write to sys_call_table
-  -> identifies malicious PID via task_struct walk
-  -> writes PID to vmi_alert_map
-  -> Hyperion XDP reads map -> XDP_DROP all packets from PID
-  -> Telos Runtime reads map -> Network Slam
-  -> Zero bytes leave the machine
-```
+
+No claim of automatic packet isolation or zero-byte exfiltration is made for the current repository snapshot.
 
 ---
 
 ## Stage 2 Memory Translation Mechanics
 
-In AArch64/ARMv8 architectures, the hypervisor operates at EL2 and leverages Stage 2 memory translation. This regime dictates how the hypervisor maps Intermediate Physical Addresses (IPAs) to the actual hardware Physical Addresses (PAs).
+This section describes the ARM64 virtualization design path. It is an architectural reference for a future ARM implementation, not evidence that the current project already implements Stage-2 page-table management.
 
-This abstraction follows the translation path: `VA -> IPA -> PA`
+In AArch64 virtualization, guest memory accesses are translated through two address-translation stages:
 
-The hypervisor manipulates specific EL2 system registers:
-- **`VTCR_EL2` (Virtualization Translation Control Register):** Controls the translation table walks required for stage 2 translation of memory accesses from Non-secure EL0 and EL1. Holds cacheability and shareability information. The `HD` bit controls hardware management of the Access flag and dirty bit state. The `SL2` field dictates the starting level of the stage 2 translation lookup.
-- **`VTTBR_EL2` (Virtualization Translation Table Base Register):** Holds the base address of the translation tables utilized during the walk.
+\[
+\text{VA} \rightarrow \text{IPA} \rightarrow \text{PA}
+\]
 
-### Stage 2 Access Permissions (S2AP)
+Where:
 
-The `S2AP` field dictates the read, write, and execute constraints applied to guest memory pages at the hypervisor level. Sentinel VMI enforces these permissions to establish trapping mechanisms for sensitive kernel regions.
+- **VA:** Virtual Address generated by the guest execution context.
+- **IPA:** Intermediate Physical Address produced by the guest Stage-1 translation.
+- **PA:** Physical Address produced by the hypervisor-controlled Stage-2 translation.
 
-| S2AP[1:0] Encoding | Hardware Interpretation | Sentinel-VMI Enforcement Strategy |
-|:----|:------|:------|
-| `0b00` | No access permitted from lower Exception Levels | Completely isolates highly sensitive hypervisor pages from the guest OS |
-| `0b01` | Read/Write access permitted | Standard memory mapping applied to general guest OS data segments |
-| `0b10` | Read-only access permitted | Enforced on guest code pages to ensure execution integrity and trap unauthorized modifications |
-| `0b11` | Read-only access permitted | Redundant read-only state utilized for specific trap-and-emulate topologies |
+Stage 1 is controlled by the guest translation regime. Stage 2 is controlled by the virtualization environment.
 
-### The HPFAR_EL2 Permission Fault Anomaly
+The hypervisor therefore has a mechanism to constrain which host physical memory is accessible through guest intermediate physical addresses.
 
-When a memory access violates the S2AP constraints, a synchronous exception is triggered and routed to EL2. The hypervisor relies on `ESR_EL2` (Exception Syndrome Register) for fault cause information and `HPFAR_EL2` (Hypervisor IPA Fault Address Register) for the faulting IPA.
+### Relevant EL2 Registers
+
+The proposed ARM implementation would need to understand the following architectural state:
+
+- **`VTCR_EL2` — Virtualization Translation Control Register:** Controls Stage-2 translation parameters, including translation granule, address size, and starting level. Applicable fields depend on the selected architectural features.
+- **`VTTBR_EL2` — Virtualization Translation Table Base Register:** Holds the base address and associated context information for the Stage-2 translation tables.
+
+These registers are part of the Stage-2 translation mechanism. They are not interchangeable with AMD NPT configuration.
+
+### Stage-2 Access Permissions (S2AP)
+
+The `S2AP` field controls Stage-2 data access permissions for the guest's Stage-2 translation regime.
+
+The encodings are:
+
+| S2AP[1:0] | Access Permission | Sentinel VMI Design Objective |
+|:---:|:---|:---|
+| `0b00` | No access | Deny data access to the region |
+| `0b01` | Read-only | Permit observation while preventing guest writes |
+| `0b10` | Write-only | Permit writes while denying reads, where appropriate |
+| `0b11` | Read/write | Permit both reads and writes, subject to Stage-1 restrictions |
+
+The effective permissions are constrained by the combination of Stage-1 and Stage-2 permissions.
+
+**Execution permissions are controlled separately** by Stage-2 execute-never attributes such as the applicable `S2XN`/`S2PXN` fields and architectural extensions. `S2AP` alone is not an execute-permission control.
+
+A proposed protection policy for a sensitive guest data page would generally investigate read-only Stage-2 access so that guest write attempts cause a Stage-2 permission fault.
+
+This is a design mechanism, not an implemented Sentinel VMI feature.
+
+### The HPFAR_EL2 Permission-Fault Consideration
+
+When an access violates Stage-2 translation constraints, the resulting abort is handled according to the architectural exception-routing rules.
+
+The hypervisor must inspect the exception syndrome and determine whether the relevant fault-address registers are valid for that particular fault.
+
+Relevant registers include:
+
+- **`ESR_EL2`:** Holds the exception syndrome, including the exception class and instruction/data abort fault information.
+- **`FAR_EL2`:** Holds the faulting virtual address for applicable synchronous abort exceptions taken to EL2.
+- **`HPFAR_EL2`:** Holds the faulting IPA for specific classes of Stage-2 faults.
 
 > [!WARNING]
-> **Architectural Errata:** According to the ARM Architecture Reference Manual, the value of `HPFAR_EL2` becomes `UNKNOWN` or architecturally invalid if the Stage 2 fault does not occur during a Stage 1 translation table walk. This is specifically the case during a Stage 2 permission fault. Attempting to read this invalid address will result in a catastrophic hypervisor panic.
+> **Do not assume that HPFAR_EL2 is valid for every Stage-2 permission fault.** Its validity depends on the fault class and whether the Stage-2 fault occurred during a Stage-1 translation-table walk. For a final data-access Stage-2 permission fault, the register can be architecturally UNKNOWN. The implementation must use the syndrome and the architecture's validity rules instead of unconditionally treating HPFAR_EL2 as the faulting IPA.
 
-Sentinel VMI implements an explicit manual address translation fallback:
-1. Read the faulting virtual address from `FAR_EL2`
-2. Issue `AT S1E1R` (Address Translate Stage 1 EL1 Read) to simulate the Stage 1 translation using the guest's regime
-3. Extract the physical address (the IPA) from `PAR_EL1` (Physical Address Register)
+### Address-Translation Fallback
 
-**Fallback Execution Path:** `FAR_EL2` -> `AT S1E1R` -> `PAR_EL1` -> `IPA`
+One possible diagnostic technique is to use an explicit Stage-1 address-translation operation to recover the IPA from a faulting virtual address, where the execution context and fault conditions permit it.
 
-> [!NOTE]
-> Because Stage-1 translation already validated the memory access rights prior to the Stage 2 abort, the hypervisor can safely utilize the EL1 translation regime and does not need to distinguish between EL0 and EL1 access privileges during this manual translation phase.
+A conceptual sequence is:
+
+1. Capture `FAR_EL2` for the relevant exception.
+2. Decode `ESR_EL2` and establish the exact fault class.
+3. Determine whether `HPFAR_EL2` is valid.
+4. Where appropriate, execute an `AT S1E1R` translation operation using the relevant guest Stage-1 context.
+5. Inspect `PAR_EL1` and check its fault status before using the resulting address.
+6. Preserve and restore architectural state as required by the implementation.
+
+**Conceptual fallback path:**
+
+```text
+ESR_EL2
+   |
+   v
+Determine fault type and validity
+   |
+   +----> HPFAR_EL2 valid
+   |          |
+   |          v
+   |        Recover IPA
+   |
+   +----> HPFAR_EL2 unavailable
+              |
+              v
+       Validate translation context
+              |
+              v
+          AT S1E1R
+              |
+              v
+            PAR_EL1
+              |
+              v
+        Validate translation result
+```
+
+This procedure is not a universal fallback. An address-translation instruction can itself encounter translation failures, and the result must not be used unless its fault state and execution regime have been validated.
+
+The use of these architectural operations requires careful integration with the guest's translation regime and the host hypervisor's exception-handling requirements.
 
 ---
 
-## Features
+## Features and Implementation Scope
 
-| Feature | Description |
-|:--------|:-----------|
-| Raw Memory Introspection | Read guest physical memory via KVM mediation without trusting the guest OS |
-| Memory Layout Parsing | Parse meaningful kernel data structures from raw bytes via BTF-first offsets |
-| NPT Guard | Hardware write-protection of sys_call_table via Nested Page Tables |
-| #NPF Trap Handler | Real-time detection of rootkit modifications through hardware fault analysis |
-| Multi-Region Integrity | Periodic hash revalidation of kernel_text, IDT, GDT, and LSTAR |
-| Behavioral Analytics | Detection of privilege transitions, orphan tasks, fork-bomb patterns |
-| Cross-Layer Bridge | Automatic PID propagation to Hyperion XDP and Telos Runtime |
-| Heki IPC | Hypervisor-Enforced Kernel Integrity via Unix Domain Socket bridge |
-| Drawbridge Protocol | Cryptographic CPUID nonce verification for safe map mutations |
+The original feature set describes the intended direction of Sentinel VMI. The following table separates design objectives from the current source snapshot.
+
+| Feature | Intended Function | Current Status |
+|:---|:---|:---|
+| Raw Memory Introspection | Read guest physical memory through an external VMI interface | Not present in current source |
+| Memory Layout Parsing | Interpret guest kernel structures using BTF/profile data | Not present in current source |
+| Process Introspection | Reconstruct guest process state independently | Not present in current source |
+| NPT Guard | Protect selected guest pages through AMD NPT permissions | Design objective |
+| Stage-2 Guard | Protect selected guest pages through ARM Stage-2 permissions | Design objective |
+| `#NPF` Handling | Classify virtualization faults associated with protected memory | Not present in current source |
+| Multi-Region Integrity | Monitor selected kernel integrity regions | Design objective |
+| Behavioral Analytics | Analyze externally observed guest execution state | Design objective |
+| Cross-Layer Bridge | Propagate trusted VMI events to enforcement components | Not integrated |
+| Process-to-Flow Attribution | Associate process metadata with network-flow state | Experimental Phase 8A code present |
+| Multiplexed Connection Falsification | Investigate connection-level attribution limitations | Experimental Phase 8B code present |
+| Go HTTP Observability | Explore request-level metadata extraction through uprobes | Experimental Phase 8C code present |
+| Hyperion XDP | Enforce network-flow blocklist decisions using XDP | Separate implementation present |
+| Heki IPC | Hypervisor-Enforced Kernel Integrity communication bridge | Design concept only |
+| Drawbridge Protocol | CPUID-based nonce verification for protected map mutations | Design concept only |
 
 ---
 
 ## Cross-Layer Signals (What Other Projects Expect)
 
-**Hyperion XDP expects:**
+The broader Sentinel Stack design originally considered a shared event interface for communicating VMI findings to network and runtime enforcement systems.
+
+The following contracts are preserved as **proposed integration interfaces**. They are not verified, active interfaces in the current source snapshot.
+
+### Hyperion XDP — Proposed Interface
 
 | Field | Type | Description |
-|:------|:-----|:-----------|
-| Map name | `vmi_alert_map` | Pinned eBPF hash map |
-| Key | `uint32_t` | Process ID (PID) |
-| Value | `uint32_t` | Threat level: 1=suspicious, 2=malicious |
+|:---|:---|:---|
+| Map name | `vmi_alert_map` | Proposed pinned eBPF map |
+| Key | `uint32_t` | Proposed process identifier |
+| Value | Structured threat metadata | Proposed threat level and event context |
 
-**Telos Runtime expects:**
+The existing Hyperion XDP implementation uses a separate `blocked_flows` map keyed by destination IPv4 address and port. It does not currently consume `vmi_alert_map`.
+
+A future interface must bridge process attribution to network-flow identity before a network packet can be reliably associated with a VMI security event.
+
+### Telos Runtime — Proposed Interface
 
 | Field | Type | Description |
-|:------|:-----|:-----------|
-| Endpoint | `localhost:8421/vmi/alert` | gRPC alert stream |
-| Payload | `{pid, threat_type, confidence}` | Alert schema |
-| Bridge helper | JSONL | Includes threat_level, timestamp_ns, reason |
+|:---|:---|:---|
+| Endpoint | `localhost:8421/vmi/alert` | Earlier proposed gRPC endpoint |
+| Payload | `{pid, threat_type, confidence}` | Proposed event information |
+| Bridge helper | JSONL | Proposed transport representation |
+
+The endpoint and schema should be treated as design references until an interoperable producer and consumer implementation are independently verified.
+
+### Event Semantics
+
+A future event should distinguish at least:
+
+- Process identity and its PID namespace context.
+- Guest identity and VM/session identifier.
+- Event timestamp and clock domain.
+- Detection reason and evidence source.
+- Threat classification and confidence semantics.
+- Network flow identity, if established.
+- Requested enforcement action.
+- Event validity and expiry.
+
+A PID alone is not a globally unique process identity. It must be scoped to the relevant guest and process namespace.
+
+---
+
+## Existing Research Implementations
+
+The current repository contains research code that is related to the larger attribution and enforcement problem. These implementations are independent of the proposed KVM/VMI architecture.
+
+### Phase 8A: Process-to-Flow Attribution
+
+**Location:** `research/phase8_attribution/`
+
+This experiment explores propagating process-associated behavior metadata into network-flow records.
+
+The current implementation contains:
+
+- Process and behavior maps.
+- Socket local storage for behavior tags.
+- A `cgroup/connect4` attachment.
+- A TC egress program.
+- A flow attribution map.
+- A userspace loader that creates worker processes and populates metadata.
+
+The experiment demonstrates a prototype data path from userspace-supplied process metadata to socket-associated network-flow records.
+
+The `sys_enter_connect` tracepoint path remains a placeholder; the active socket-association approach uses `cgroup/connect4`, which provides access to socket context.
+
+**Limitations:** This is not a general-purpose process attribution system. Metadata is pre-populated by userspace, and no independent VMI-based process verification is performed.
+
+### Phase 8B: Multiplexed Connection Falsification
+
+**Location:** `research/phase8b_multiplex/`
+
+This experiment investigates whether an identity attached at connection creation remains correct when multiple application requests share a persistent connection.
+
+The experiment:
+
+1. Associates a behavior identifier with a socket at connection time.
+2. Generates request-specific test identifiers in an `X-Bid` HTTP header.
+3. Observes outgoing packet payloads using TC egress.
+4. Compares the socket-associated identifier with the request-specific identifier.
+5. Emits events for userspace comparison.
+
+The code tracks request index and socket reuse count to help localize attribution mismatches.
+
+**Limitations:**
+
+- Uses a custom plaintext test header.
+- Searches a bounded packet payload rather than implementing TCP stream reassembly.
+- Does not inspect encrypted HTTPS application data.
+- Does not constitute a general-purpose protocol parser.
+- The current snapshot lacks a complete reproducible build environment for this experiment.
+
+### Phase 8C: Go HTTP Request Observability
+
+**Location:** `research/phase8c_discovery/`
+
+This experiment explores application-level request observability with eBPF uprobes attached to selected Go `net/http` methods.
+
+The code attempts to inspect:
+
+- Request pointers.
+- Process and thread identifiers.
+- HTTP method and host.
+- Request context pointers.
+- OpenTelemetry trace identifiers.
+
+The design uses perf events to communicate observations to a userspace Go program.
+
+**Limitations:**
+
+- Relies on hardcoded Go runtime and structure offsets.
+- Depends on implementation-specific calling conventions.
+- Depends on internal OpenTelemetry structure layout.
+- Does not establish compatibility across Go releases.
+- Requires additional build and validation work before it can be treated as reproducible.
+
+These three experiments are research components, not evidence of a completed VMI engine.
 
 ---
 
@@ -212,314 +559,676 @@ Sentinel VMI implements an explicit manual address translation fallback:
 
 ### Prerequisites
 
-- AMD processor with AMD-V (SVM) and Nested Page Table (NPT) support
-- Linux Kernel 6.x with kvmi-v7 patchset applied
-- KVM enabled (`CONFIG_KVM`, `CONFIG_KVM_AMD`, `CONFIG_KVM_INTROSPECTION=y`)
-- `libkvmi` userspace library
-- `libbpf` for cross-layer eBPF map access
-- GCC 11+ or LLVM/Clang 12+
+The requirements depend on which part of the repository is being developed.
 
-### Building
+**For the proposed KVM/VMI architecture:**
+
+- Linux host with KVM enabled.
+- Supported virtualization hardware.
+- Appropriate AMD-V/NPT or ARM virtualization capabilities, depending on the target.
+- A suitable KVM/KVMI integration for the selected implementation.
+- Guest kernel symbols or BTF/profile data for semantic introspection.
+- An isolated nested virtualization test environment where supported.
+
+These prerequisites describe the future VMI development environment; they do not imply that the current repository can build or run a complete VMI engine.
+
+**For the existing Hyperion XDP component:**
+
+- Linux with XDP support.
+- Go 1.25 or a compatible toolchain for the checked-in Go module.
+- Clang and BPF development headers.
+- `libbpf` headers.
+- Permissions to load BPF programs and attach XDP.
+
+### Building Hyperion
+
+The existing Hyperion subproject has a dedicated Makefile.
 
 ```bash
 git clone https://github.com/nevinshine/sentinel-vmi.git
-cd sentinel-vmi
+cd sentinel-vmi/enforcement/hyperion
 
-# Standard build
-make all
+# Build release BPF and userspace artifacts
+make build-release
 
-# Build with libbpf bridge support (Phase 4)
-make USE_BPF=1
-
-# Run unit tests
-make test
+# Build with instrumentation enabled
+make build-instrumented
 ```
 
-### Running
+The build invokes `bpf2go` to generate Go bindings for the XDP program and then compiles the userspace binaries.
 
-> [!CAUTION]
-> ALL VMI kernel experiments must run inside a nested KVM Virtual Machine. Execution on bare-metal host operating systems is strictly prohibited during development to prevent catastrophic host panics. The feedback loop for errors at the hypervisor level is a kernel panic and hard reboot with no error messages and no debugger.
+### Running Hyperion
+
+Load the XDP program on a selected network interface:
 
 ```bash
-# Set up the nested KVM VM
-./scripts/setup_vm.sh
-
-# Build the custom kernel with kvmi-v7 patches
-./scripts/build_kernel.sh
-
-# Run the VMI engine inside the nested VM
-sudo ./sentinel-vmi
+sudo ./bin/flowctl load eth0
 ```
+
+Add a network destination to the blocklist:
+
+```bash
+sudo ./bin/flowctl add 192.0.2.10:443
+```
+
+Remove a network destination from the blocklist:
+
+```bash
+sudo ./bin/flowctl delete 192.0.2.10:443
+```
+
+Start the enforcement daemon after the XDP map has been pinned and the expected decision bus is available:
+
+```bash
+sudo ./bin/hyperiond
+```
+
+The daemon consumes `decision_bus.jsonl` and updates the pinned `hyperion_blocked_flows` map.
+
+### Hyperion Tests
+
+The Hyperion Makefile provides these integration-test targets:
+
+```bash
+sudo make test-ttl
+sudo make test-saturation
+```
+
+Run them only in an isolated test environment with a suitable XDP-capable interface.
+
+### Building the Phase 8 Research Experiments
+
+The Phase 8 modules contain individual `go:generate` directives for BPF generation.
+
+However, the current repository snapshot does not contain a consistent, complete set of supporting headers and build metadata for every research module. In particular, the Phase 8B module lacks its own `go.mod`, and the expected local header directories are not present in the checked-in tree.
+
+The Phase 8C target directory also contains separate `main` functions in the same Go package, which requires correction before a conventional package build can succeed.
+
+These experiments should therefore be treated as source-level research prototypes rather than a currently reproducible all-in-one build.
+
+---
+
+## Running Kernel Experiments Safely
+
+> [!CAUTION]
+> Hypervisor and kernel-level experiments can crash the guest or host. Do not test experimental memory-protection or virtualization-fault handling against a workstation host that contains important workloads or data.
+
+The intended VMI development approach is to use an isolated virtualized environment with:
+
+- Disposable guest images.
+- Snapshots before experiments.
+- Serial console access.
+- Kernel debugging symbols.
+- Host-side recovery access.
+- A controlled test workload.
+- Explicitly documented virtualization and hardware requirements.
+
+A nested KVM VM is useful for many development and testing scenarios, but hardware virtualization support and nested virtualization availability must be verified on the actual environment.
+
+The current repository does not provide the scripts or implementation needed to create and run the complete VMI engine described in the design.
 
 ---
 
 ## Project Structure
 
-```
+The following reflects the current source organization, not the earlier planned C daemon layout.
+
+```text
 sentinel-vmi/
-├── src/
-│   ├── main.c              # Entry point, VMI session management
-│   ├── kvmi_setup.c        # KVM introspection API setup and handshake
-│   ├── memory.c            # Guest physical memory access via kvmi
-│   ├── task_walker.c       # task_struct parsing and process list walker
-│   ├── npt_guard.c         # Nested Page Table manipulation via KVM ioctl
-│   ├── npf_handler.c       # #NPF fault trap and analysis engine
-│   ├── bridge.c            # Cross-layer eBPF map signaling to Telos/Hyperion
-│   ├── heki_server.c       # Heki IPC Unix Domain Socket server
-│   └── cpuid_handler.c     # CPUID Drawbridge nonce handler
-├── include/
-│   ├── sentinel_vmi.h      # Shared definitions
-│   ├── task_offsets.h       # task_struct field offsets by kernel version
-│   └── vmi_alert_map.h     # Shared map definition with Hyperion/Telos
-├── tests/
-│   ├── test_memory.c       # Phase 1 tests
-│   ├── test_task_walker.c  # Phase 2 tests
-│   ├── test_npt.c          # Phase 3 tests
-│   └── test_bridge.c       # Phase 4 tests
-├── scripts/
-│   ├── build_kernel.sh     # Custom kernel build script
-│   ├── setup_vm.sh         # Nested KVM VM setup
-│   └── run_tests.sh        # Full test suite
 ├── .github/
 │   └── workflows/
-│       └── vmi-build.yml   # GitHub Actions kernel build CI
+│       └── vmi-build.yml
+│
+├── deploy/
+│   └── vagrant/
+│       ├── Vagrantfile
+│       └── vagrant-libvirt.xml
+│
 ├── docs/
-│   ├── threat-model.md     # VMI-specific threat model
-│   ├── architecture.md     # Phase-by-phase architecture
-│   └── setup.md            # How to build the custom kernel
-├── Makefile
+│   ├── complete-feature-spec.md
+│   └── rebuild-roadmap.md
+│
+├── enforcement/
+│   └── hyperion/
+│       ├── bpf/
+│       │   └── hyperion.bpf.c
+│       ├── cmd/
+│       │   ├── flowctl/
+│       │   │   └── main.go
+│       │   └── hyperiond/
+│       │       └── main.go
+│       ├── internal/
+│       │   └── xdp/
+│       │       └── loader.go
+│       ├── pkg/
+│       │   ├── bus/
+│       │   ├── maps/
+│       │   ├── model/
+│       │   └── ttl/
+│       ├── tests/
+│       ├── Makefile
+│       └── go.mod
+│
+├── research/
+│   ├── phase8_attribution/
+│   │   ├── cmd/
+│   │   ├── internal/
+│   │   │   └── bpf/
+│   │   └── go.mod
+│   │
+│   ├── phase8b_multiplex/
+│   │   ├── cmd/
+│   │   └── internal/
+│   │       └── bpf/
+│   │
+│   └── phase8c_discovery/
+│       ├── cmd/
+│       │   └── target/
+│       ├── internal/
+│       │   └── bpf/
+│       └── go.mod
+│
+├── .gitignore
 └── README.md
 ```
+
+The repository also currently contains generated build artifacts and Vagrant machine state. These should be treated as local development data rather than source files. In particular, generated machine state and credentials must not be tracked in the public repository.
 
 ---
 
 ## Engineering Phases
 
-<details>
-<summary><b>Phase 1: Raw Memory Introspection</b> — Read guest memory via KVM</summary>
+The following sections preserve the original longer-term architecture and research concepts.
 
-- KVM file descriptor management and kvmi API setup
-- Raw guest physical memory dump via `kvmi_read_physical()`
-- Page table walker for guest virtual to physical translation
-- Guest physical address != host physical address; KVM memslots translate
+**The distinction is important:** these are design and research proposals, not verified implementation milestones. The phase numbering is inherited from earlier project planning and does not establish that all intervening phases were implemented.
+
+<details>
+<summary><b>Phase 1: Raw Memory Introspection</b> — Read guest memory through KVM</summary>
+
+Design objectives:
+
+- KVM file descriptor and VM session management.
+- KVMI API setup and session negotiation where supported.
+- Guest physical memory access.
+- Guest virtual-to-physical translation.
+- KVM memory-slot resolution for guest physical memory.
+- VM pause/resume and safe resource cleanup.
+- Support for retry handling and bounded memory reads.
+
+Acceptance criteria:
+
+- Establish a reproducible introspection session.
+- Read a known guest physical memory region and compare it with an independent guest-side reference.
+- Validate address translation against controlled test mappings.
+- Verify error handling for invalid and unmapped regions.
 
 </details>
 
 <details>
-<summary><b>Phase 2: Memory Layout Parsing</b> — Parse kernel structures from raw bytes</summary>
+<summary><b>Phase 2: Memory Layout Parsing</b> — Interpret kernel structures from raw memory</summary>
 
-- BTF-first offset loader with kernel-profile fallback
-- Process list walker (`init_task` -> all processes via linked list)
-- Expanded extraction: PID/TGID/PPID, comm, mm, files, namespaces, flags
-- Credential parsing (uid/gid/euid/egid/capabilities)
-- Behavioral analytics: privilege transitions, orphan tasks, fork-bomb patterns
+Design objectives:
+
+- BTF-first offset discovery.
+- Kernel profile identification.
+- Validated fallback offsets where needed.
+- `init_task` resolution.
+- Process-list traversal through guest memory.
+- PID, TGID, PPID, `comm`, `mm`, files, namespaces, and flags extraction.
+- Credential and capability interpretation.
+- Process ancestry reconstruction.
+
+Potential analysis:
+
+- Detect differences between externally reconstructed process state and guest-reported state.
+- Examine privilege transitions.
+- Identify inconsistent process relationships.
+- Investigate hidden executable regions and suspicious memory mappings.
+
+Acceptance criteria:
+
+- Validate structure offsets against controlled kernel builds.
+- Test at least two guest kernel versions.
+- Compare reconstructed process state against independently collected guest state.
+- Document limitations caused by kernel configuration and version differences.
 
 </details>
 
 <details>
-<summary><b>Phase 3: NPT Guard</b> — Hardware sys_call_table protection</summary>
+<summary><b>Phase 3: NPT Guard</b> — Hardware protection of selected guest memory</summary>
 
-- Nested Page Table manipulation via KVM ioctl
-- `sys_call_table` physical address resolution and NPT write-protection
-- `#NPF` trap handler with fault classification (legitimate vs rootkit)
-- Multi-region integrity baseline and periodic hash revalidation
-- Optional IDT/GDT/LSTAR/kernel_text guard regions
+Design objectives:
+
+- Identify the physical backing of selected guest memory regions.
+- Establish protection policies in the appropriate virtualization layer.
+- Investigate read-only protection of sensitive data pages.
+- Develop a controlled virtualization-fault path.
+- Classify faults using reliable architectural context.
+- Restore protection after permitted modifications.
+- Establish a repeatable integrity baseline.
+
+Potential protection targets:
+
+- `sys_call_table`.
+- Selected kernel text regions.
+- IDT and GDT structures.
+- Other carefully selected integrity-sensitive regions.
+
+Acceptance criteria:
+
+- Demonstrate that a controlled guest write produces the expected virtualization event.
+- Verify that protection remains effective after permitted operations.
+- Verify correct fault handling and guest recovery.
+- Test false-positive and fault-classification scenarios.
+- Measure overhead under controlled workloads.
 
 </details>
 
 <details>
-<summary><b>Phase 4: Cross-Layer Bridge</b> — Connect VMI to the Sentinel Stack</summary>
+<summary><b>Phase 4: Cross-Layer Bridge</b> — Connect trusted VMI findings to external enforcement</summary>
 
-- Malicious PID detection from Phase 2 + Phase 3
-- Pinned `vmi_alert_map` eBPF map for cross-layer propagation
-- Signal to Hyperion XDP for low-latency drops
-- Signal to Telos Runtime for taint elevation
-- Producer orchestration with dedup and burst escalation
-- Resilient TCP transport with reconnect backoff
+Design objectives:
+
+- Define a structured event schema.
+- Provide a reliable producer-side event pipeline.
+- Associate VM, process, and flow identifiers.
+- Add deduplication and event expiry semantics.
+- Define policy delivery and failure recovery.
+- Explore integration with Hyperion XDP and runtime enforcement systems.
+
+Potential integrations:
+
+- Hyperion XDP network-flow decisions.
+- Telos Runtime policy updates.
+- Sentinel Runtime security responses.
+- Other independently validated enforcement consumers.
+
+Acceptance criteria:
+
+- Demonstrate event delivery using a defined schema.
+- Verify correct process and flow attribution.
+- Demonstrate safe handling of duplicate, stale, and malformed events.
+- Verify deterministic enforcement behavior with an isolated test consumer.
 
 </details>
+
+<details>
+<summary><b>Phase 5: Advanced Introspection</b> — Expand guest-kernel structural coverage</summary>
+
+Potential research areas:
+
+- Network socket structure traversal.
+- Hidden socket detection.
+- Filesystem metadata inspection.
+- Kernel module list consistency.
+- Detection of selected hidden or modified kernel structures.
+- Hypervisor and host-side monitoring hardening.
+
+These features require independent validation for every supported kernel version and data structure.
+
+</details>
+
+<details>
+<summary><b>Phase 6: Telos Integration</b> — Explore cross-boundary execution policy</summary>
+
+Long-term research direction:
+
+- Explore a shared execution-policy representation across userspace, guest-kernel, and virtualization layers.
+- Investigate how higher-level execution intent could inform lower-level enforcement.
+- Define policy consistency between multiple enforcement layers.
+- Explore formal validation of policy transformations.
+- Establish fail-closed behavior only where the architecture can safely guarantee it.
+
+This phase remains a future integration direction, not an existing Telos compilation target.
+
+</details>
+
+### Long-Horizon Research Concepts
+
+The following concepts were part of the earlier Sentinel design and are retained for research continuity. They are exploratory mathematical and systems-design ideas; no implementation or experimental validation is implied by their inclusion.
+
 <details>
 <summary><b>Phase 15: Execution Authority Attribution</b> — Causal mapping of semantic lineage</summary>
 
-- `struct execution_authority` introduced to bind hardware isolation directly to semantic continuity.
-- Maps capability evolution (`CAP_NAMESPACE_TRANSITION`, `CAP_PTRACE_FOREIGN`) natively.
-- Evaluates temporal capability drift and topology anomalies.
+Proposed concepts:
+
+- `struct execution_authority` to represent execution identity and associated capabilities.
+- Model capability changes such as `CAP_NAMESPACE_TRANSITION` and `CAP_PTRACE_FOREIGN`.
+- Track changes in execution authority over time.
+- Investigate temporal capability drift and topology anomalies.
+- Explore the relationship between external memory evidence and execution lineage.
+
+Research question:
+
+How can an external observer distinguish an expected capability transition from an execution-context change that indicates suspicious privilege or authority manipulation?
 
 </details>
 
 <details>
-<summary><b>Phase 16: Distributed Semantic Coherence</b> — Global field thermodynamics</summary>
+<summary><b>Phase 16: Distributed Semantic Coherence</b> — System-wide execution relationships</summary>
 
-- Sentinel transitions from actor-local introspection to a system-wide semantic governance model.
-- Introduces `struct semantic_field` tracking capability pressure, authority entropy, and centralization.
-- Thermodynamic variables (`semantic_inertia`, `semantic_temperature`) decay mathematically per `semantic_epoch`.
+Proposed concepts:
+
+- `struct semantic_field` as a representation of relationships between execution entities.
+- Track capability pressure, authority distribution, and centralization.
+- Investigate temporal state variables such as `semantic_inertia` and `semantic_temperature`.
+- Explore a bounded update model based on a `semantic_epoch`.
+- Distinguish local execution consistency from system-wide structural consistency.
+
+Research question:
+
+Can distributed execution relationships reveal anomalies that are not visible when each process is analyzed independently?
 
 </details>
 
 <details>
-<summary><b>Phase 17: Semantic Conservation & Field Closure</b> — Enforcing mathematical closure laws</summary>
+<summary><b>Phase 17: Semantic Conservation & Field Closure</b> — Consistency constraints for authority changes</summary>
 
-- Applies formal execution physics equations to the VM state.
-- Computes `conservation_delta`, proving mathematically whether `authority_mass` emerged legally.
-- Implements `authority_curvature` across topological execution edges.
-- Enforces strict execution closure states: `FIELD_COHERENT` -> `FIELD_COLLAPSING` -> `FIELD_IRRECOVERABLE`.
+Proposed concepts:
+
+- `conservation_delta` as a measure of unexpected changes in modeled authority.
+- `authority_mass` as a conceptual quantity associated with execution authority.
+- `authority_curvature` as a representation of changes across execution relationships.
+- Explore state classifications such as `FIELD_COHERENT`, `FIELD_COLLAPSING`, and `FIELD_IRRECOVERABLE`.
+- Investigate whether authority transitions can be represented using explicit accounting rules.
+
+These are proposed model variables, not established physical quantities or formally proven security invariants.
 
 </details>
 
 <details>
 <summary><b>Phase 18: Predictive Semantic Collapse</b> — Counterfactual topology projections</summary>
 
-- Sentinel mathematically estimates trajectory stability (`struct semantic_trajectory`).
-- Calculates `trajectory_curvature` as the 2nd derivative of divergence `d²(divergence)/d(epoch²)`.
-- Identifies `escape_velocity` natively from execution geometry.
-- Tracks **Observer Effect** dominance: mathematically guarantees Sentinel's own interventions (`#PF` traps, quarantines) do not artificially collapse the execution topology.
+Proposed concepts:
+
+- `struct semantic_trajectory` to represent the evolution of execution relationships.
+- `trajectory_curvature` as a candidate measure of changing divergence.
+- `escape_velocity` as a conceptual measure of structural change.
+- Investigate whether observed state trajectories can provide early warning of structural instability.
+- Examine the effect of observation and intervention on the observed system.
+
+Research question:
+
+Can a bounded predictive model detect changes in execution topology before a conventional integrity violation becomes observable?
 
 </details>
 
 <details>
-<summary><b>Phase 19: Counterfactual Stabilization Theory</b> — Minimum-energy topology repair</summary>
+<summary><b>Phase 19: Counterfactual Stabilization Theory</b> — Minimum-impact intervention</summary>
 
-- Transforms Sentinel from a security monitor into an autonomous runtime topology regulator. 
-- Performs zero-latency differential counterfactual replay over multiple hypothetical intervention candidates (Observe, Throttle, Quarantine, Freeze).
-- Automatically selects the stabilization chain that requires the lowest `intervention_minimality` while preserving `recovery_integrity`.
-- Formalizes **Observer Dominance**: If regulatory force introduces more topological distortion than it resolves, Sentinel enforces a less destructive stabilization path.
+Proposed concepts:
 
-</details>
+- Compare possible intervention strategies before applying a policy.
+- Investigate candidate actions such as Observe, Throttle, Quarantine, and Freeze.
+- `intervention_minimality` as a conceptual cost measure.
+- `recovery_integrity` as a recovery constraint.
+- Study whether more restrictive actions introduce unnecessary operational disruption.
 
-<details>
-<summary><b>Phase 20: Autonomous Equilibrium Steering</b> — Continuous semantic homeostasis</summary>
-
-- Graduates Sentinel into a continuous homeostasis engine governed by two distinct control loops.
-- **Fast Path** (micro-timescale) handles EPT/MSR traps with zero-latency topological tensor updates (shear, resonance, friction, flux) without running heavy counterfactual solving.
-- **Slow Path** (macro-timescale) runs asynchronously, continuously evaluating attractor states and applying minimum-energy micro-corrections only when the topology escapes structural deadzones.
-- Dynamically classifies attractors using topological scars, allowing Sentinel to differentiate `ATTRACTOR_HEALTHY` stability from `ATTRACTOR_PARASITIC` (a stable rootkit) via causal conservation ancestry.
+The original design called this a counterfactual stabilization model. It remains a research proposal and does not currently perform live counterfactual replay or autonomous intervention.
 
 </details>
 
 <details>
-<summary><b>Phase 21: Semantic Phase Mechanics & Criticality</b> — Macroscopic topology physics</summary>
+<summary><b>Phase 20: Autonomous Equilibrium Steering</b> — Multi-timescale policy evaluation</summary>
 
-- Elevates Sentinel into a true macroscopic runtime ecology regulator, introducing topological **Phase Mechanics** and **Criticality Cascades**.
-- Prevents structural oscillation via **Phase Transition Hysteresis**, bridging dynamical stability boundaries (`PHASE_ORDERED` -> `PHASE_TURBULENT`) mathematically without heuristic chatter.
-- Tracks **Observer Energy Integral** using temporal decay, definitively bounding arbitrary regulatory intervention when natural recovery is impossible, preventing infinite observer-poisoning.
-- Introduces **Semantic Compressibility** as a field-response property, allowing Sentinel to differentiate between rigid, highly-coupled systems and naturally elastic, uncoupled topologies.
-- Replaces naive stabilization memory with geometrically weighted **Topology Fingerprints**, preventing historically destructive interventions based on the shape of the mathematical collapse rather than the action type.
-- Formally isolates the concept of mathematical **Trust Collapse** from deterministic **Topology Reconfiguration**, laying the foundation for autonomous resilience.
+Proposed concepts:
+
+- A fast path for immediate virtualization and integrity events.
+- A slower path for evaluating longer-term system behavior.
+- Separate low-latency enforcement from computationally expensive analysis.
+- Investigate stability conditions and policy deadzones.
+- Explore classifications such as `ATTRACTOR_HEALTHY` and `ATTRACTOR_PARASITIC`.
+- Evaluate recovery paths without allowing the monitor to introduce unacceptable additional instability.
+
+These control-loop ideas require explicit cost, stability, and safety models before any autonomous behavior can be justified.
+
+</details>
+
+<details>
+<summary><b>Phase 21: Semantic Phase Mechanics & Criticality</b> — Structural stability research</summary>
+
+Proposed concepts:
+
+- Study changes between relatively stable and highly dynamic execution topologies.
+- Investigate phase-transition hysteresis to reduce policy oscillation.
+- Explore temporal measures of intervention cost.
+- Investigate semantic compressibility as a possible structural-response measure.
+- Maintain topology fingerprints for evaluating repeated intervention outcomes.
+- Distinguish changes caused by adversarial behavior from ordinary system reconfiguration.
+
+The labels `PHASE_ORDERED` and `PHASE_TURBULENT` are conceptual research states, not current detector outputs.
 
 </details>
 
 <details>
 <summary><b>Phase 22: Semantic Reconfiguration Mechanics</b> — Adaptive topology governance</summary>
 
-- Finalizes the transition from flat security stabilization into **Geometric Execution Dynamics**, differentiating between mathematical Trust Collapse (attacks) and large-scale Ecological Reconfiguration (orchestration shocks).
-- Implements an **Anisotropic Compressibility Tensor**, formally recognizing that execution ecologies compress unevenly across authority, namespace, and execution axes.
-- Conserves macroscopic restructuring energy through a resolved **Phase Energy Tensor**, modeling the exact thermodynamic redistribution of instability before phase boundaries are breached.
-- Tracks **Latent Phase Energy** mathematically as stored geometric strain (`suppressed divergence + reduced elasticity + high coupling`), ensuring that stable rootkits masking their external flux are still targeted for regulation.
-- Employs **Spatiotemporal Distance** by attaching a `temporal_gradient` to Topology Fingerprints, meaning identical structural shapes expanding at different speeds are mathematically differentiated.
-- Limits Observer Poisoning through localized, priority-evicted **Observer Scars**, favoring the decay of slowly-healing localized trauma over short-term temporal noise.
+Proposed concepts:
+
+- Explore Geometric Execution Dynamics as a model for changes across authority, namespace, and execution relationships.
+- Investigate anisotropic compressibility across different execution dimensions.
+- Model changes in structural energy through a proposed Phase Energy Tensor.
+- Explore latent structural strain and its relationship with observable behavior.
+- Attach temporal information to topology fingerprints.
+- Study localized observer effects and the cost of persistent monitoring.
+
+The proposed model must be made measurable and falsifiable before its terminology can be treated as a concrete security mechanism.
 
 </details>
 
 <details>
-<summary><b>Phase 23: Ecological Regeneration & Evolution Mechanics</b> — Runtime semantic ecology control theory</summary>
+<summary><b>Phase 23: Ecological Regeneration & Evolution Mechanics</b> — Runtime semantic ecology research</summary>
 
-- Elevates Sentinel into a true deterministic semantic ecology mechanics engine, modeling execution topologies as self-repairing, thermodynamic ecosystems capable of emergent evolution.
-- Replaces static container/namespace boundaries with **Emergent Ecosystem Boundaries** defined dynamically by internal coherence outweighing external coupling (`legitimacy_flux > external_pressure`).
-- Implements **Thermodynamic Ecological Healing**, allowing stable systems to proactively spend energy reserves to regenerate historically compromised topologies (`recoverable_debt`) without artificially clearing structurally irreversible scars.
-- Tracks targeted **Latent Energy Release Channels**, enabling metastable geometries to discharge accumulated strain physically through distinct channels (curvature explosion vs. fragmentation vs. namespace propagation).
-- Introduces **Semantic Fibrosis (Scar Fusion)**, mathematically grouping temporally and spatially correlated observer scars into macro-clusters to properly penalize long-lived parasitic enclaves that absorb localized interventions.
-- Evolves **Topology Reconfiguration** into a full tensorial cross-coupling architecture, recognizing that adaptation, convergence, and fragmentation influence each other directionally during large-scale phase transitions.
+Proposed concepts:
 
-</details>
+- Model collections of execution entities as evolving systems.
+- Investigate emergent ecosystem boundaries.
+- Explore recovery of previously compromised execution relationships.
+- Represent accumulated recovery constraints through `recoverable_debt`.
+- Study different forms of latent structural instability.
+- Investigate Semantic Fibrosis and the relationship between repeated interventions and persistent structural changes.
+- Explore cross-coupling between adaptation, convergence, and fragmentation.
 
-<details>
-<summary><b>Phase 24: Teleological Alignment</b> — Teleological runtime evolution theory</summary>
-
-- Extends Sentinel into a true deterministic teleological evolution calculus by modeling the evolutionary directional intent of execution topologies, distinguishing healthy adaptation from highly-evolved parasitic concealment.
-- Replaces static history tracking with **Path-Integrated Teleological Drift**, computing a `teleological_integral` by comparing the `observed_drift` of an ecosystem against its `expected_drift` from its `origin_epoch`, preserving replayability without unbounded state cloning.
-- Evolves semantic fibrosis into **Irreversible Topology Remodeling**, permanently clamping the `elasticity_range` of parasitic ecosystems within their `species_manifold` to gradually restrict their physical capacity to masquerade as healthy orchestrators.
-- Implements **Multi-Reservoir Ecological Energy** (Structural, Regenerative, Adaptive, Containment) and strictly limits thermodynamic transfers via `energy_exchange` constraints (conversion loss and entropy generation) to prevent non-physical "free" adaptation.
-- Enforces **Basin-Local Thermodynamic Irreversibility**. Each thermodynamic regeneration cycle permanently elevates the local basin's `entropy_floor`, guaranteeing that mathematically perfect recovery remains physically impossible over long time horizons.
-- Introduces foundational structures for **Semantic Speciation** and **Ecological Bifurcation**, allowing macro-ecosystems to dynamically split, merge, and specialize while being formally governed by lineage continuity.
-- Maps cross-ecosystem relational alignment via a global **Ecological Graph**, preventing highly-evolved parasitic enclaves from camouflaging as locally coherent while globally destabilizing the execution field.
+This is a conceptual extension of the earlier topology research, not a completed runtime ecology engine.
 
 </details>
 
 <details>
-<summary><b>Phase 25: Strategic Evolutionary Dynamics</b> — Adversarial Teleological Calculus</summary>
+<summary><b>Phase 24: Teleological Alignment</b> — Temporal evolution and lineage</summary>
 
-- Elevates Sentinel from a topology stabilization engine into an **Adversarial Teleological Calculus**, embedding the regulator within a competitive strategic field where parasitic topologies mathematically optimize against stabilization logic.
-- Eliminates symbolic anthropomorphism (e.g. "intent") in favor of mechanistic **Strategic Utility Geometry**. Ecosystems are modeled dynamically seeking to maximize persistence utilities (concealment, propagation, authority retention) under strict thermodynamic limits.
-- Defines parasitic behavior as **Persistent Utility Asymmetry under Conservation-Constrained Pressure**. The engine detects "suspiciously efficient stability" by measuring `adversarial_efficiency`, mathematically mapping how successfully an ecosystem suppresses local curvature despite immense thermodynamic stress.
-- Enforces geometric **Thermodynamic Mimicry Costs**. Camouflage is not a passive state but requires active optimization work. Mimicry mathematically drains an ecosystem's adaptive energy proportional to the square of its alignment precision, ensuring high-fidelity camouflage eventually physically collapses under its own maintenance burden.
-- Introduces **Dual-Scale Strategic Interaction Geometry**, mapping both pairwise ecosystem exploitation (authority laundering, local propagation) and global graph alignment (distributed camouflage, field legitimacy shaping).
-- Embeds **Regulator Adversarial Exposure**. Sentinel actively observes its own stabilization predictability and the `adaptation_response_rate` of the target ecology, mathematically verifying if an ecosystem is rapidly adjusting its topological fingerprint specifically to out-adapt the observer.
+Proposed concepts:
 
-</details>
+- Study the difference between expected and observed execution evolution.
+- `teleological_integral` as a proposed path-integrated divergence measure.
+- Compare `observed_drift` with `expected_drift` from an `origin_epoch`.
+- Investigate long-term structural changes and their relationship with execution lineage.
+- Explore irreversible topology remodeling.
+- Study multiple conceptual energy reservoirs and constrained energy exchange.
+- Investigate semantic speciation and ecological bifurcation.
+- Model global relationships through an Ecological Graph.
 
-<details>
-<summary><b>Phase 26: Field-Adaptive Strategic Dynamics</b> — Layer 9 Field Mechanics</summary>
-
-- Progresses Sentinel into **Strategic Adaptive Field Mechanics (Layer 9)**. Advanced ecologies are no longer modeled adapting *inside* a fixed semantic field; they are now modeled adapting the *field itself*, manipulating detection geometry and thermodynamics.
-- Defines **Semantic Resource Competition** via a `semantic_resource_field` where adaptive capacity and entropy budgets are strictly or semi-conserved. Ecologies must geometrically compete over physical evolution pathways, forcing resource-starvation mechanics onto camouflage.
-- Implements **Counterfactual Alignment Simulation**. When an ecology oscillates its topology to create fake, engineered turbulence (evading adversarial efficiency detection), Sentinel compares its trajectory against a bounded `counterfactual_manifold`. If the turbulence lacks `entropy_authenticity`, the ecology is mathematically penalized for stabilization evasion.
-- Solves **Strategic Equilibria Deadlocks**. By analyzing the physical source of field stability, the engine distinguishes healthy ecological coherence from fragile, coercive deadlocks (`adaptive_contestation`) caused by mutual adversarial suppression.
-- Expands global adversarial adaptation into **Cooperative Distributed Mimicry**. Parasitic topologies can form decentralized insurgency geometries (`coalition_resilience`), collectively laundering intent and distributing entropy generation.
-- Formally embeds the regulator into the thermodynamic environment via `regulator_embedding`. Sentinel mathematically recognizes that its interventions burn field adaptive capacity, resulting in inevitable `observability_loss` and `adaptive_blindness` as the adversary explicitly adapts around observation boundaries.
+Terms such as teleological drift are conceptual model variables and do not imply that execution intent can currently be inferred or proven.
 
 </details>
 
 <details>
-<summary><b>Phase 27: Constitutional Runtime Governance</b> — Layer 10 & 11 Final Field Mechanics</summary>
+<summary><b>Phase 25: Strategic Evolutionary Dynamics</b> — Adversarial adaptation research</summary>
 
-- Reaches the mathematically mature endpoint of the architecture: **Constitutional Runtime Governance (Layer 11)**. Sentinel formally abandons the computationally authoritarian quest for perfect intent resolution in favor of **uncertainty-bounded stabilization**.
-- Acknowledges **Strategic Indistinguishability** and allows the graceful emergence of **Semantic Dark Regions** (`semantic_dark_region`). Dark regions replace binary visibility, leveraging `dark_region_permeability` to monitor information leakage and adaptive transparency rather than forcing destructive inference.
-- Enforces an **Information-Theoretic Superlinear Mimicry Cost** (`concealment_information_cost`). Perfect camouflage requires thermodynamic state tracking and coalition synchronization. This forces mimicry to drain adaptive capacity superlinearly, ensuring complex parasitic concealment naturally starves out.
-- Implements **Observability Conservation** (`observability_field`). Sentinel now recognizes that aggressive stabilization burns future inferential capacity. The engine actively avoids "observability heat death" by penalizing interventions that destroy long-term visibility.
-- Establishes **Semantic Constitutional Constraints** (`constitutional_constraint`). Sentinel self-enforces hard limits on intervention energy and recoverability preservation. The regulator now optimizes for **recoverable coexistence** under irreducible uncertainty, mathematically ensuring that the cure never becomes more destructive than the adversary.
+Proposed concepts:
+
+- Model an adversary that adapts to monitoring and stabilization strategies.
+- Replace informal intent descriptions with measurable strategic utility variables.
+- Investigate concealment, propagation, and authority retention as modeled objectives.
+- `adversarial_efficiency` as a proposed measure of persistent structural stability under intervention pressure.
+- Investigate the modeled cost of camouflage.
+- Study interactions at both pairwise and system-wide levels.
+- Evaluate whether an observer's predictability can itself become an attack surface.
+
+This phase proposes an adversarial model for security research; it does not provide a demonstrated adversary-optimization engine.
 
 </details>
+
+<details>
+<summary><b>Phase 26: Field-Adaptive Strategic Dynamics</b> — Adaptation of detection boundaries</summary>
+
+Proposed concepts:
+
+- Investigate how an adversarial execution environment might adapt the conditions under which it is observed.
+- `semantic_resource_field` as a representation of constrained adaptive resources.
+- Counterfactual alignment simulation using a bounded `counterfactual_manifold`.
+- Investigate `entropy_authenticity` as a potential way to distinguish genuine behavioral change from engineered turbulence.
+- Study strategic equilibrium and cooperative concealment.
+- Model the effect of monitoring interventions on future observability through `regulator_embedding`.
+
+This is a theoretical extension of the prior adversarial model and requires explicit operational definitions and validation.
+
+</details>
+
+<details>
+<summary><b>Phase 27: Constitutional Runtime Governance</b> — Uncertainty-bounded policy</summary>
+
+Proposed concepts:
+
+- Move away from assuming that every execution state can be classified with certainty.
+- Investigate `semantic_dark_region` as a representation of unresolved or unobservable state.
+- Study adaptive transparency and information leakage.
+- `concealment_information_cost` as a candidate cost model for adversarial mimicry.
+- `observability_field` as a representation of the effect of intervention on future monitoring capability.
+- `constitutional_constraint` as a proposed limit on how aggressively a monitor may intervene.
+- Favor bounded and recoverable policy changes under irreducible uncertainty.
+
+The intended principle is that a monitoring and enforcement system must account for the disruption introduced by its own actions.
+
+These constraints are research objectives, not mathematical guarantees currently provided by Sentinel VMI.
+
+</details>
+
 ---
 
 ## Architecture and Interoperability Matrix
 
-| Execution Layer | Sentinel Component | Primary Technology & Enforcement | Strategic Objective |
-|:------|:------|:------|:------|
-| **Hypervisor (KVM)** | **`sentinel-vmi`** | AMD-V / NPT Guard / ARMv8 EL2 | Out-of-band Hypervisor Introspection, memory monitoring |
-| Ring 0 (Compile) | `sentinel-cc` | LLVM / Policy-Carrying Code | Compile-time intent validation, Call-Stack CFI, ASLR-aware enforcement |
-| Ring 0 (Runtime) | `telos-runtime` | eBPF-LSM | Intent correlation, Information Flow Control (IFC), and Taint Tracking |
-| Ring 0 (Runtime) | Sentinel RT | Seccomp / eBPF / io_uring | Host Intrusion Detection System (HIDS), Citadel recursive tracking |
-| Wire / Physical NIC | `hyperion-xdp` | XDP / eBPF | Low-latency network drop and proxy enforcement |
+The following matrix illustrates the intended relationship between the different Sentinel projects. It describes architectural roles, not verified end-to-end integration.
+
+| Execution Layer | Component | Primary Technology | Intended Objective |
+|:---|:---|:---|:---|
+| Hypervisor | `sentinel-vmi` | KVM / AMD-V / ARMv8 EL2 | External guest-memory introspection and integrity monitoring |
+| Compile Time | `sentinel-cc` | LLVM / Policy-Carrying Code | Compile-time syscall metadata and policy enforcement research |
+| Guest / Host Runtime | `telos-runtime` | eBPF / LSM | Runtime execution and kernel-policy research |
+| Runtime | `sentinel-runtime` | Seccomp / eBPF-LSM | Process-level runtime security |
+| Network | `hyperion-xdp` | XDP / eBPF | Network-flow enforcement |
+| Attribution Research | Sentinel VMI Phase 8 | eBPF / Go uprobes | Process, socket, flow, and request attribution experiments |
+
+The components have separate repositories and independent implementation maturity. The matrix should not be interpreted as proof that a unified enforcement pipeline is operational.
 
 ---
 
-## Building & Development
+## Research and Development Priorities
 
-### Prerequisites
+The most useful next steps for Sentinel VMI are to make the intended architecture reproducible and independently testable.
 
-- Linux Kernel >= 5.15 (with `CONFIG_KVM` enabled)
-- `gcc` / `clang`
-- `make`
-- `libelf-dev`
-- Optional: `libbpf-dev` (for cross-layer eBPF signaling)
+| Priority | Work Item | Expected Evidence |
+|:---:|:---|:---|
+| 1 | Establish the target KVM/KVMI environment | Reproducible host and guest configuration |
+| 2 | Restore a minimal external guest-memory reader | Known-address read tests and error handling |
+| 3 | Implement guest address translation | Translation tests against controlled mappings |
+| 4 | Validate guest structure parsing | Cross-version BTF/profile validation |
+| 5 | Investigate NPT/Stage-2 protection | Controlled write-fault experiments |
+| 6 | Establish a structured event producer | Schema tests and lifecycle semantics |
+| 7 | Integrate external enforcement | Reproducible end-to-end tests |
+| 8 | Evaluate performance and reliability | Baselines, overhead measurements, and failure analysis |
 
-### Build Commands
+The research prototypes under Phase 8 can continue independently while the VMI architecture is rebuilt.
+
+---
+
+## Testing and Continuous Integration
+
+The repository includes a GitHub Actions workflow at:
+
+```text
+.github/workflows/vmi-build.yml
+```
+
+The workflow currently expects root-level commands such as:
 
 ```bash
-make all            # Full build
-make USE_BPF=1      # Build with libbpf bridge
-make test           # Run all unit tests
-make clean          # Clean build artifacts
+make clean
+make
+make test-unit
 ```
+
+However, the current repository does not contain a root Makefile, a root-level VMI daemon, or the referenced root-level test target.
+
+Consequently, the current workflow does not establish that Sentinel VMI builds successfully. The inspected workflow run failed during its VMI daemon build step, and later test and kernel-build steps were skipped.
+
+### Existing Hyperion Tests
+
+The Hyperion subproject contains:
+
+```text
+enforcement/hyperion/tests/
+├── test_saturation.sh
+└── test_ttl_recovery.sh
+```
+
+These scripts exercise the Hyperion dataplane and its cleanup behavior. They are not tests of KVM-based memory introspection or protected guest memory.
+
+### Required VMI Validation
+
+A future VMI CI pipeline should distinguish between tests that can run on ordinary hosted runners and tests requiring virtualization support.
+
+**Ordinary CI tests:**
+
+- Build and static checks.
+- Address translation unit tests using controlled test data.
+- Parser tests against captured kernel metadata.
+- Event schema validation.
+- Fault-classification unit tests.
+
+**Virtualization integration tests:**
+
+- KVM capability detection.
+- Guest VM creation.
+- External guest-memory reads.
+- Guest kernel structure reconstruction.
+- Controlled protected-page write attempts.
+- Fault classification and guest recovery.
+- Event delivery to an isolated enforcement consumer.
+
+The virtualization-dependent suite should be explicitly skipped or marked unavailable when the runner cannot provide the required hardware and kernel facilities. A successful ordinary build must not be reported as successful NPT or VMI validation.
+
+---
+
+## Security Considerations and Limitations
+
+Sentinel VMI is an experimental research project and is not a production hypervisor security product.
+
+The main limitations of the current source snapshot are:
+
+- A complete KVM/KVMI guest introspection engine is not present.
+- External guest physical memory access is not implemented in the current source tree.
+- Guest process-list reconstruction is not implemented.
+- AMD NPT and ARM Stage-2 memory protection are design objectives.
+- A virtualization `#NPF` fault-handling engine is not present.
+- The proposed shared VMI alert interface is not implemented.
+- Process-to-flow and request-level attribution experiments are limited prototypes.
+- Hyperion is a separate XDP blocklist implementation, not a VMI-integrated policy engine.
+- The Phase 8 research modules do not yet have a consistent, complete build environment.
+- The GitHub Actions workflow still refers to a root daemon and build targets that are absent.
+
+All experiments involving kernel execution, BPF, KVM, or hypervisor memory protection should use isolated, disposable environments.
 
 ---
 
 ## License
 
-GPL License — see [LICENSE](LICENSE).
+A top-level `LICENSE` file is not currently present in the repository.
+
+The project-wide license should be explicitly established before the repository is presented as having a particular license. Individual source-file license declarations do not, by themselves, establish a single repository-wide license.
 
 ---
 
 <p align="center">
-  <b>Sentinel VMI</b> — <em>Because hardware enforces what software cannot.</em>
+  <b>Sentinel VMI</b><br>
+  <em>Because the guest's trust boundary should not define the limits of its observation.</em>
 </p>
